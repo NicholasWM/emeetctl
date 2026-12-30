@@ -2,7 +2,7 @@
 //! Cada chamada abre o dispositivo, age e fecha: a câmera pode ser desconectada entre chamadas.
 
 use emeetctl_core::record::{Audio, Options, PcOptions, Recorder};
-use emeetctl_core::{light, ControlKind, Light, Mic, Mode, Target, Video};
+use emeetctl_core::{capture, light, ControlKind, Light, Mic, Mode, Target, Video};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::Mutex;
@@ -136,14 +136,22 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "list_screen_targets",
+            "description": "O que dá para gravar da tela com start_pc_recording: monitores, áreas de trabalho (qual está à vista) e janelas (id, título, programa, área).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "start_pc_recording",
-            "description": "Começa a gravar o PC: o som que sai do computador (chamada, vídeo) e o microfone, cada um na sua trilha, num MKA; com video=true grava também a tela inteira (X11) num MKV, pela GPU (NVENC) quando dá. Uma gravação por vez; pare com stop_recording e transcreva com transcribe_recording.",
+            "description": "Começa a gravar o PC: o som que sai do computador (chamada, vídeo) e o microfone, cada um na sua trilha, num MKA; com video=true grava também a tela (X11) num MKV, pela GPU (NVENC) quando dá: inteira, ou só o que vier em windows, workspaces e monitors (list_screen_targets), lado a lado se for mais de um. Janela coberta e área de trabalho fora de vista são gravadas do mesmo jeito. Uma gravação por vez; pare com stop_recording e transcreva com transcribe_recording.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "video": { "type": "boolean", "description": "Grava também a tela. Padrão: false (só áudio)." },
+                    "video": { "type": "boolean", "description": "Grava também a tela. Padrão: false (só áudio), ou true se vier algum alvo." },
+                    "windows": { "type": "array", "items": { "type": "string" }, "description": "Janelas: id ou trecho do título ou do programa." },
+                    "workspaces": { "type": "array", "items": { "type": "string" }, "description": "Áreas de trabalho: número (a primeira é 1), nome ou 'atual'; '2@DP-1' pega só um monitor dela." },
+                    "monitors": { "type": "array", "items": { "type": "string" }, "description": "Monitores, pelo nome da saída." },
                     "system": { "type": "boolean", "description": "Grava o som do sistema. Padrão: true." },
-                    "mic": { "type": "string", "description": "Microfone: 'padrao' (o normal), 'limpo', 'nenhum' (só o sistema), 'todos' (cada microfone USB na sua trilha) ou um microfone de list_microphones." },
+                    "mic": { "type": "string", "description": "Microfone: 'todos' (cada microfone USB na sua trilha; é o padrão), 'padrao' (a entrada padrão), 'limpo', 'nenhum' (só o sistema) ou um microfone de list_microphones." },
                     "fps": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Quadros por segundo da tela. Padrão: 15." },
                     "seconds": { "type": "integer", "minimum": 1, "description": "Para sozinha depois de N segundos." },
                     "output": { "type": "string", "description": "Caminho do arquivo (.mka ou .mkv). Sem ele: pasta de música ou de vídeos, pc-<data e hora>." }
@@ -195,6 +203,25 @@ fn light() -> Result<Light, String> {
     let p = emeetctl_core::find().map_err(|e| e.to_string())?;
     let h = p.hidraw.ok_or("canal HID da câmera não encontrado")?;
     Light::open(&h).map_err(|e| e.to_string())
+}
+
+/// Os alvos da tela pedidos em `monitors`, `workspaces` e `windows`.
+fn screen_targets(a: &Value) -> Result<Vec<capture::Target>, String> {
+    let list = |k: &str| -> Vec<&str> {
+        let v = a.get(k).and_then(Value::as_array);
+        v.into_iter().flatten().filter_map(Value::as_str).collect()
+    };
+    let (m, w, n) = (list("monitors"), list("workspaces"), list("windows"));
+    if m.is_empty() && w.is_empty() && n.is_empty() {
+        return Ok(vec![]);
+    }
+    let all = capture::targets().map_err(|e| e.to_string())?;
+    m.into_iter()
+        .map(|s| all.monitor(s))
+        .chain(w.into_iter().map(|s| all.workspace(s)))
+        .chain(n.into_iter().map(|s| all.window(s)))
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())
 }
 
 fn video() -> Result<Video, String> {
@@ -353,6 +380,7 @@ fn call(name: &str, a: &Value) -> R {
             *rec = Some(r);
             Ok(st)
         }
+        "list_screen_targets" => Ok(json!(capture::targets().map_err(e)?)),
         "start_pc_recording" => {
             let mut rec = RECORDING.lock().unwrap();
             if let Some(r) = rec.as_mut() {
@@ -361,10 +389,15 @@ fn call(name: &str, a: &Value) -> R {
                 }
             }
             let flag = |k: &str, d: bool| a.get(k).and_then(Value::as_bool).unwrap_or(d);
+            let targets = screen_targets(a)?;
             let mut o = PcOptions {
-                video: flag("video", false),
+                video: flag("video", !targets.is_empty()),
+                targets,
                 system: flag("system", true),
-                mic: Audio::parse(a.get("mic").and_then(Value::as_str)).map_err(e)?,
+                mic: match a.get("mic").and_then(Value::as_str) {
+                    Some(m) => Audio::parse(Some(m)).map_err(e)?,
+                    None => Audio::every_or_default(),
+                },
                 ..PcOptions::default()
             };
             if let Some(f) = a.get("fps").and_then(Value::as_u64) {
