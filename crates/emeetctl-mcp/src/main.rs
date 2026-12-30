@@ -1,7 +1,7 @@
 //! Servidor MCP por stdio (JSON-RPC 2.0, uma mensagem por linha).
 //! Cada chamada abre o dispositivo, age e fecha: a câmera pode ser desconectada entre chamadas.
 
-use emeetctl_core::record::{Audio, Options, PcOptions, Recorder};
+use emeetctl_core::record::{self, Audio, Options, PcOptions, Recorder};
 use emeetctl_core::{capture, light, ControlKind, Light, Mic, Mode, Target, Video};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -169,6 +169,18 @@ fn tools() -> Value {
                     "language": { "type": "string", "description": "Idioma da fala (pt, en...). Sem ele: detecta por trilha." }
                 },
                 "required": ["path"]
+            }
+        },
+        {
+            "name": "set_recording_mute",
+            "description": "Emudece ou religa uma fonte de som da gravação do PC em andamento, sem parar. Vale só para a gravação: o microfone segue ligado para os outros programas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "track": { "type": "string", "description": "Trecho do título da trilha: 's600l' (câmera), 'yeti', 'sistema'." },
+                    "muted": { "type": "boolean", "description": "true emudece, false religa." }
+                },
+                "required": ["track", "muted"]
             }
         },
         {
@@ -423,6 +435,18 @@ fn call(name: &str, a: &Value) -> R {
             o.language = a.get("language").and_then(Value::as_str).map(Into::into);
             let t = emeetctl_core::transcribe::transcribe(path.as_ref(), &o).map_err(e)?;
             Ok(json!(t))
+        }
+        "set_recording_mute" => {
+            let mut rec = RECORDING.lock().unwrap();
+            let r = rec.as_mut().ok_or("nenhuma gravação em andamento")?;
+            let piece = a.get("track").and_then(Value::as_str);
+            let piece = piece.ok_or("argumento 'track' ausente")?;
+            let muted = a.get("muted").and_then(Value::as_bool);
+            let muted = muted.ok_or("argumento 'muted' ausente")?;
+            let titles = r.tracks().iter().map(|(t, _)| t.clone()).collect();
+            let title = record::find_track(titles, piece).map_err(e)?;
+            r.set_muted(&title, muted).map_err(e)?;
+            Ok(json!({ "track": title, "muted": muted }))
         }
         "stop_recording" => {
             let r = RECORDING
