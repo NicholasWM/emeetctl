@@ -148,7 +148,7 @@ impl Targets {
             })
     }
 
-    /// Uma área de trabalho: `2`, `Vixting`, `atual`, e `2@DP-1` para um monitor só.
+    /// Uma área de trabalho: `2`, `Trabalho`, `atual`, e `2@DP-1` para um monitor só.
     pub fn workspace(&self, s: &str) -> Result<Target> {
         let (area, monitor) = match s.rsplit_once('@') {
             Some((a, m)) => (a.trim(), Some(self.find_monitor(m)?.name.clone())),
@@ -1008,7 +1008,7 @@ mod tests {
         };
         Targets {
             monitors: vec![monitor("HDMI-2", 1080), monitor("DP-1", 0)],
-            workspaces: ["Vixting", "Jogos"]
+            workspaces: ["Trabalho", "Jogos"]
                 .iter()
                 .enumerate()
                 .map(|(i, n)| WorkspaceInfo {
@@ -1038,7 +1038,7 @@ mod tests {
         assert_eq!(t.workspace("1@dp-1").unwrap(), area(1, Some("DP-1")));
         assert!(t.workspace("9").is_err());
         assert!(t.workspace("1@VGA").is_err());
-        assert_eq!(t.label(&area(1, Some("DP-1"))), "área 1 (Vixting) em DP-1");
+        assert_eq!(t.label(&area(1, Some("DP-1"))), "área 1 (Trabalho) em DP-1");
     }
 
     #[test]
