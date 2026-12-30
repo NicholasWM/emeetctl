@@ -236,7 +236,7 @@ impl Audio {
             .into_iter()
             .filter_map(|d| {
                 let (_, node) = pw.source_for_card(d.card)?;
-                Some((node, format!("{TRACK_MIC} · {}", d.short())))
+                Some((node, mic_track(&d.short())))
             })
             .collect();
         if mics.is_empty() {
@@ -312,6 +312,8 @@ pub struct PcOptions {
     pub system: bool,
     /// O microfone; `Audio::None` deixa só o sistema.
     pub mic: Audio,
+    /// Trilhas que começam mudas, pelo título ([`PcOptions::tracks`]).
+    pub muted: Vec<String>,
     pub output: Option<PathBuf>,
     pub seconds: Option<u32>,
     /// Quadros por segundo da tela.
@@ -325,6 +327,7 @@ impl Default for PcOptions {
             targets: vec![],
             system: true,
             mic: Audio::Default,
+            muted: vec![],
             output: None,
             seconds: None,
             fps: 15,
@@ -333,6 +336,28 @@ impl Default for PcOptions {
 }
 
 impl PcOptions {
+    /// As fontes de som, na ordem: o nome no pulse e o título da trilha.
+    fn sources(&self) -> Vec<(&str, &str)> {
+        let mut v = self.mic.sources();
+        if self.system {
+            // o monitor da saída padrão: tudo o que o computador está tocando
+            v.push(("@DEFAULT_MONITOR@", TRACK_SYSTEM));
+        }
+        v
+    }
+
+    /// Emudece desde o começo a trilha com este trecho no título.
+    pub fn mute(&mut self, piece: &str) -> Result<()> {
+        let title = find_track(self.tracks(), piece)?;
+        self.muted.push(title);
+        Ok(())
+    }
+
+    /// O título de cada trilha de som, sem a mistura.
+    pub fn tracks(&self) -> Vec<String> {
+        self.sources().iter().map(|(_, t)| t.to_string()).collect()
+    }
+
     pub fn format(&self) -> Format {
         if self.video {
             Format::Mkv
@@ -346,6 +371,12 @@ impl PcOptions {
 /// primeiro, depois o sistema. A transcrição usa esse nome para dizer quem falou.
 pub const TRACK_MIC: &str = "Microfone";
 pub const TRACK_SYSTEM: &str = "Sistema";
+
+/// Título da trilha de um microfone, quando são vários.
+pub fn mic_track(short: &str) -> String {
+    format!("{TRACK_MIC} · {short}")
+}
+
 /// Todas as fontes misturadas numa trilha só, a primeira do arquivo: é a que
 /// um player comum toca. A transcrição pula esta e usa as separadas.
 pub const TRACK_ALL: &str = "Tudo";
@@ -553,11 +584,7 @@ fn pc_args(
         ]),
         None => {}
     }
-    let mut tracks = o.mic.sources();
-    if o.system {
-        // o monitor da saída padrão: tudo o que o computador está tocando
-        tracks.push(("@DEFAULT_MONITOR@", TRACK_SYSTEM));
-    }
+    let tracks = o.sources();
     for (src, title) in &tracks {
         a.extend(aligned.clone());
         a.extend(
@@ -587,9 +614,16 @@ fn pc_args(
     let sync = "aresample=async=1:first_pts=0";
     let n = tracks.len();
     let mut graph: Vec<String> = (0..n)
-        .map(|i| match mixed {
-            true => format!("[{}:a]{sync},asplit[m{i}][t{i}]", first_audio + i),
-            false => format!("[{}:a]{sync}[t{i}]", first_audio + i),
+        .map(|i| {
+            let input = first_audio + i;
+            // o mudo é um volume com nome, que dá para mudar gravando
+            let on = u8::from(!o.muted.iter().any(|m| m == tracks[i].1));
+            let split = if mixed {
+                format!(",asplit[m{i}]")
+            } else {
+                String::new()
+            };
+            format!("[{input}:a]volume@s{i}={on},{sync}{split}[t{i}]")
         })
         .collect();
     if mixed {
@@ -651,6 +685,28 @@ fn pc_args(
     a
 }
 
+/// A trilha com este trecho no título (`s600l`, `yeti`, `sistema`). Trecho que
+/// serve em mais de uma é erro, para não emudecer a errada.
+pub fn find_track(tracks: Vec<String>, piece: &str) -> Result<String> {
+    let wanted = piece.trim().to_lowercase();
+    let mut found: Vec<&String> = tracks
+        .iter()
+        .filter(|t| !wanted.is_empty() && t.to_lowercase().contains(&wanted))
+        .collect();
+    match (found.pop(), found.is_empty()) {
+        (Some(t), true) => Ok(t.clone()),
+        _ => Err(Error::Invalid(format!(
+            "'{piece}' não indica uma trilha só (há {})",
+            tracks.join(", ")
+        ))),
+    }
+}
+
+/// `c` é a tecla do ffmpeg que manda um comando a um filtro; `-1` é "agora".
+fn mute_command(track: usize, muted: bool) -> String {
+    format!("cvolume@s{track} -1 volume {}\n", u8::from(!muted))
+}
+
 pub struct Recorder {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -660,6 +716,8 @@ pub struct Recorder {
     /// Nó de vídeo (`/dev/videoN`) ou tela (`:1`).
     video: Option<String>,
     system: bool,
+    /// Trilhas da gravação do PC e se estão mudas.
+    tracks: Vec<(String, bool)>,
     started: Instant,
     stderr: Arc<Mutex<String>>,
     done: bool,
@@ -762,7 +820,7 @@ impl Recorder {
                 grabber.map(|g| (g, o.fps)),
             )
         };
-        match start("h264_nvenc") {
+        let started = match start("h264_nvenc") {
             // sem GPU NVIDIA (ou sem NVENC no ffmpeg): codifica na CPU
             Err(_) if display.is_some() => {
                 // o ffmpeg abre o arquivo antes de iniciar o codificador
@@ -770,7 +828,14 @@ impl Recorder {
                 start("libx264")
             }
             r => r,
-        }
+        };
+        started.map(|mut r| {
+            r.tracks = o.tracks().into_iter().map(|t| (t, false)).collect();
+            for (title, muted) in &mut r.tracks {
+                *muted = o.muted.contains(title);
+            }
+            r
+        })
     }
 
     fn spawn(
@@ -854,6 +919,7 @@ impl Recorder {
             audio,
             video,
             system,
+            tracks: vec![],
             started: Instant::now(),
             stderr,
             done: false,
@@ -868,6 +934,24 @@ impl Recorder {
             std::thread::sleep(Duration::from_millis(50));
         }
         Ok(rec)
+    }
+
+    /// Trilhas da gravação do PC, pelo título, e se estão mudas.
+    pub fn tracks(&self) -> &[(String, bool)] {
+        &self.tracks
+    }
+
+    /// Emudece ou religa uma trilha sem parar de gravar. Vale só para esta
+    /// gravação: o microfone segue ligado para os outros programas. (O mudo do
+    /// PipeWire não serve: ele é lembrado e as próximas gravações sairiam mudas.)
+    pub fn set_muted(&mut self, title: &str, muted: bool) -> Result<()> {
+        let i = self.tracks.iter().position(|(t, _)| t == title);
+        let i = i.ok_or_else(|| Error::Invalid(format!("trilha '{title}' não existe")))?;
+        let stdin = self.stdin.as_mut();
+        let stdin = stdin.ok_or_else(|| Error::Invalid("a gravação já parou".into()))?;
+        stdin.write_all(mute_command(i, muted).as_bytes())?;
+        self.tracks[i].1 = muted;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -1020,7 +1104,7 @@ mod tests {
         assert!(!a.contains("x11grab"));
         assert!(a.contains("-stream_name Microfone -i default"));
         assert!(a.contains("-stream_name Sistema -i @DEFAULT_MONITOR@"));
-        assert!(a.contains("-filter_complex [0:a]aresample=async=1:first_pts=0,asplit[m0][t0];[1:a]aresample=async=1:first_pts=0,asplit[m1][t1];[m0][m1]amix=inputs=2:duration=longest:normalize=0[tudo] -map [tudo] -map [t0] -map [t1]"));
+        assert!(a.contains("-filter_complex [0:a]volume@s0=1,aresample=async=1:first_pts=0,asplit[m0][t0];[1:a]volume@s1=1,aresample=async=1:first_pts=0,asplit[m1][t1];[m0][m1]amix=inputs=2:duration=longest:normalize=0[tudo] -map [tudo] -map [t0] -map [t1]"));
         assert!(a.contains("-metadata:s:a:0 title=Tudo -disposition:a:0 default"));
         assert!(a.contains("-metadata:s:a:1 title=Microfone -disposition:a:1 0"));
         assert!(a.contains("-metadata:s:a:2 title=Sistema -disposition:a:2 0"));
@@ -1071,7 +1155,7 @@ mod tests {
         )
         .join(" ");
         assert!(a.contains("-f x11grab -framerate 15 -draw_mouse 1 -i :1"));
-        assert!(a.contains("-map 0:v -filter_complex [1:a]aresample=async=1:first_pts=0[t0] -map [t0] -metadata:s:a:0 title=Sistema"));
+        assert!(a.contains("-map 0:v -filter_complex [1:a]volume@s0=1,aresample=async=1:first_pts=0[t0] -map [t0] -metadata:s:a:0 title=Sistema"));
         assert!(a.contains("-t 3 -c:v h264_nvenc -preset p4 -cq 30"));
         let cpu = pc_args(
             &o,
@@ -1105,6 +1189,22 @@ mod tests {
         assert!(a.contains("-map 0:v -filter_complex [1:a]"));
         assert!(a.contains("-r 15 -vsync cfr -shortest -c:v h264_nvenc"));
         assert!(args(5120, 2160).contains("-vf scale=4096:4096"));
+    }
+
+    #[test]
+    fn muted_tracks_start_silent_and_change_while_recording() {
+        let o = PcOptions {
+            muted: vec![TRACK_MIC.into()],
+            ..PcOptions::default()
+        };
+        assert_eq!(o.tracks(), [TRACK_MIC, TRACK_SYSTEM]);
+        assert_eq!(find_track(o.tracks(), "sist").unwrap(), TRACK_SYSTEM);
+        assert!(find_track(o.tracks(), "m").is_err());
+        assert!(find_track(o.tracks(), "yeti").is_err());
+        let a = pc_args(&o, None, "h264_nvenc", ZERO, Path::new("/x.mka")).join(" ");
+        assert!(a.contains("[0:a]volume@s0=0,") && a.contains("[1:a]volume@s1=1,"));
+        assert_eq!(mute_command(1, true), "cvolume@s1 -1 volume 0\n");
+        assert_eq!(mute_command(0, false), "cvolume@s0 -1 volume 1\n");
     }
 
     #[test]

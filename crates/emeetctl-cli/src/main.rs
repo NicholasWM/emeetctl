@@ -101,6 +101,10 @@ enum Cmd {
         /// s600l, nano, vid:pid, trecho do nome)
         #[arg(short, long)]
         mic: Option<String>,
+        /// Deixa muda a trilha com este trecho no título: s600l, yeti, sistema
+        /// (repita para mais de uma)
+        #[arg(long, value_name = "TRILHA")]
+        mute: Vec<String>,
         /// Não grava o som do sistema, só o microfone
         #[arg(long)]
         no_system: bool,
@@ -397,6 +401,7 @@ fn run(cli: Cli) -> R {
             monitor,
             list: _,
             mic,
+            mute,
             no_system,
             fps,
             seconds,
@@ -419,7 +424,8 @@ fn run(cli: Cli) -> R {
                     targets.push(all.window(s)?);
                 }
             }
-            let o = PcOptions {
+            let mut o = PcOptions {
+                muted: vec![],
                 video: video || !targets.is_empty(),
                 targets,
                 system: !no_system,
@@ -431,6 +437,9 @@ fn run(cli: Cli) -> R {
                 seconds,
                 fps,
             };
+            for m in &mute {
+                o.mute(m)?;
+            }
             let t = (!no_transcribe).then_some(emeetctl_core::transcribe::Options {
                 model,
                 language: lang,
