@@ -24,7 +24,7 @@ The vendor app (EMEET Studio) only exists for Windows and macOS. The light proto
 | Headphone output of the mic (Yeti Nano): volume, mute | ✔ | `emeetctl mic -d nano headphones -12` | `set_headphones` |
 | Recording to a file: video (camera + any mic, MP4/MKV/WebM) or audio only (WAV/FLAC/MP3/Opus/M4A). With the virtual camera on, it records from a free output, so Meet and the preview keep working | ✔ | `emeetctl record -f mkv -m limpo` | `start_recording`, `stop_recording`, `get_recording` |
 | Recording the PC: what the computer plays (call, video) and the mic in separate tracks (MKA), every USB mic on its own track by default | ✔ ("Só áudio" + "Gravar também o som do PC") | `emeetctl pc` / `emeetctl pc -m nano` | `start_pc_recording`, `stop_recording` |
-| Recording the screen with those same audio tracks: everything, or chosen monitors, workspaces and windows, side by side in one video (MKV, NVENC on NVIDIA, x264 otherwise). A covered window or a workspace that is not in view is recorded all the same, so you can keep working elsewhere. X11 only | ✔ ("Tela", with a preview) | `emeetctl pc --video` / `-w chrome` / `-a 2` / `--monitor DP-1`; `emeetctl pc --list` | `list_screen_targets`, `start_pc_recording` |
+| Recording the screen with those same audio tracks: everything, or chosen monitors, workspaces and windows, side by side in one video (MKV, NVENC on NVIDIA, x264 otherwise). A covered window or a workspace that is not in view is recorded all the same, so you can keep working elsewhere. X11 only | ✔ ("Tela", with a preview and a switch for each audio source, live) | `emeetctl pc --video` / `-w chrome` / `-a 2` / `--monitor DP-1`; `emeetctl pc --list` | `list_screen_targets`, `start_pc_recording` |
 | Local transcription (Whisper via `whisper-ctranslate2`, GPU with CPU fallback): each track on its own, interleaved by time with the track name (Microfone / Sistema), `.txt` + `.srt` next to the file | ✔ | `emeetctl transcribe file.mka` (automatic after `emeetctl pc`) | `transcribe_recording` |
 | Live camera preview (MJPEG 1280×720, YUYV fallback; released when paused) | ✔ | | |
 | Device info (serial, firmware) | ✔ | `emeetctl info` | `get_status` |
@@ -77,6 +77,7 @@ emeetctl pc                        # PC audio (system + mic) to ~/Music, transcr
 emeetctl pc --video --lang en      # plus the screen, to ~/Videos; English speech
 emeetctl pc --list                 # monitors, workspaces and windows to choose from
 emeetctl pc -w "Google Meet"       # one window, even covered or in another workspace
+emeetctl pc -w Meet --mute s600l   # keep the camera mic silent in the recording only
 emeetctl pc -a 2 -a 3@DP-1         # workspace 2, and workspace 3 on one monitor, side by side
 emeetctl transcribe call.mka --model medium   # transcribe an existing recording
 emeetctl --json status             # machine-readable output
@@ -90,7 +91,7 @@ emeetctl --json status             # machine-readable output
 claude mcp add emeetctl -- emeetctl-mcp
 ```
 
-Tools: `get_status`, `set_light_power`, `set_light_color`, `set_light_mode`, `set_light_brightness`, `list_image_controls`, `set_image_control`, `reset_image_controls`, `list_microphones`, `get_mic_status`, `set_mic_gain`, `set_mic_mute`, `set_mic_default`, `set_headphones`, `set_clean_mic`, `start_recording`, `list_screen_targets`, `start_pc_recording`, `stop_recording`, `get_recording`, `transcribe_recording` (mic tools take an optional `device`). Each call opens the device, acts and closes it, so the camera can be unplugged between calls.
+Tools: `get_status`, `set_light_power`, `set_light_color`, `set_light_mode`, `set_light_brightness`, `list_image_controls`, `set_image_control`, `reset_image_controls`, `list_microphones`, `get_mic_status`, `set_mic_gain`, `set_mic_mute`, `set_mic_default`, `set_headphones`, `set_clean_mic`, `start_recording`, `list_screen_targets`, `start_pc_recording`, `set_recording_mute`, `stop_recording`, `get_recording`, `transcribe_recording` (mic tools take an optional `device`). Each call opens the device, acts and closes it, so the camera can be unplugged between calls.
 
 ## Protocol
 
