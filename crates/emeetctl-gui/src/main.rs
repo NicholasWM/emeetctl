@@ -1,6 +1,7 @@
 //! Interface gráfica do emeetctl (egui): prévia ao vivo à esquerda, painel de controles à direita.
 
 mod preview;
+mod screen;
 mod theme;
 mod worker;
 
@@ -8,7 +9,7 @@ use eframe::egui::{self, Color32, RichText};
 use emeetctl_core::mic::{self, Meter};
 use emeetctl_core::record::{self, Audio, Format, Options, PcOptions, Recorder};
 use emeetctl_core::{light, Control, ControlKind, Mode, Target};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -136,6 +137,9 @@ struct App {
     /// Gravação em andamento (o ffmpeg roda à parte; a janela só acompanha).
     rec: Option<Recorder>,
     rec_video: bool,
+    /// Grava a tela, com `screen` dizendo o quê; `rec_video` fica desligado.
+    rec_screen: bool,
+    screen: screen::Picker,
     rec_video_format: Format,
     rec_audio_format: Format,
     /// Fonte do som, como em `emeetctl record --mic`: padrao, limpo, nenhum ou a placa.
@@ -143,6 +147,8 @@ struct App {
     /// Só áudio: grava também o som que sai do PC (chamada, vídeo), cada um na
     /// sua trilha, como `emeetctl pc`.
     rec_system: bool,
+    /// Trilhas mudas na gravação da tela e do PC, pelo título.
+    rec_muted: BTreeSet<String>,
     rec_last: Option<PathBuf>,
     rec_error: Option<String>,
 }
@@ -150,6 +156,7 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> App {
         theme::apply(&cc.egui_ctx);
+        let on_screen = tab_arg().as_deref() == Some("tela");
         let (tx, wrx) = mpsc::channel();
         let (wtx, rx) = mpsc::channel();
         let ctx = cc.egui_ctx.clone();
@@ -183,12 +190,15 @@ impl App {
             meter_error: None,
             shown_db: mic::FLOOR_DB,
             rec: None,
-            rec_video: true,
+            rec_video: !on_screen,
+            rec_screen: on_screen,
+            screen: screen::Picker::new(&cc.egui_ctx),
             rec_video_format: Format::Mp4,
             rec_audio_format: Format::Mp3,
             // todas as fontes: cada microfone e o som do PC
             rec_audio: "todos".into(),
             rec_system: true,
+            rec_muted: BTreeSet::new(),
             rec_last: None,
             rec_error: None,
         }
@@ -883,11 +893,15 @@ impl App {
         self.rec
             .as_ref()
             .and_then(|r| r.video())
+            // na gravação da tela, é o nome do que está sendo gravado
+            .filter(|p| p.starts_with("/dev"))
             .map(|p| p.display().to_string())
     }
 
     fn rec_format(&self) -> Format {
-        if self.rec_video {
+        if self.rec_screen {
+            Format::Mkv
+        } else if self.rec_video {
             self.rec_video_format
         } else if self.rec_system {
             Format::Mka
@@ -900,7 +914,7 @@ impl App {
         let format = self.rec_format();
         let virtual_on = self.snap.as_ref().is_some_and(|s| s.virtualcam.active);
         let mut o = Options::new(format);
-        if format.has_video() {
+        if self.rec_video {
             if virtual_on {
                 // a prévia fica na saída dela; a gravação pega outra
                 o.avoid = self
@@ -914,12 +928,22 @@ impl App {
                 self.texture = None;
             }
         }
-        let pc = !format.has_video() && self.rec_system;
-        let started = Audio::parse(Some(&self.rec_audio)).and_then(|a| match pc {
+        let pc = self.rec_screen || !self.rec_video && self.rec_system;
+        let audio = match self.rec_screen {
+            true => Ok(Audio::every_or_default()),
+            false => Audio::parse(Some(&self.rec_audio)),
+        };
+        let started = audio.and_then(|a| match pc {
             true => Recorder::start_pc(&PcOptions {
-                video: false,
+                video: self.rec_screen,
+                targets: match self.rec_screen {
+                    true => self.screen.selected.clone(),
+                    false => vec![],
+                },
+                fps: self.screen.fps,
                 system: true,
                 mic: a,
+                muted: self.rec_muted.iter().cloned().collect(),
                 ..PcOptions::default()
             }),
             false => {
@@ -975,7 +999,7 @@ impl App {
         }
         if self.rec_video {
             v.push(("Sem som".into(), "nenhum".into()));
-        } else if self.rec_system {
+        } else if self.rec_system || self.rec_screen {
             v.push((
                 "Todos os microfones (cada um na sua trilha)".into(),
                 "todos".into(),
@@ -985,24 +1009,88 @@ impl App {
         v
     }
 
+    /// Trilhas de som da gravação que vai começar, pelo título.
+    fn planned_tracks(&self) -> Vec<String> {
+        if self.rec_video || !self.rec_system && !self.rec_screen {
+            return vec![];
+        }
+        let mics = self.snap.iter().flat_map(|s| &s.mics);
+        let mut v: Vec<String> = match self.rec_audio.as_str() {
+            "nenhum" => vec![],
+            "todos" => mics.map(|m| record::mic_track(&m.short())).collect(),
+            _ => vec![record::TRACK_MIC.into()],
+        };
+        if v.is_empty() && self.rec_screen {
+            v.push(record::TRACK_MIC.into());
+        }
+        v.push(record::TRACK_SYSTEM.into());
+        v
+    }
+
+    /// Liga e desliga cada fonte de som, antes e durante a gravação.
+    fn track_switches(&mut self, ui: &mut egui::Ui) {
+        let tracks: Vec<(String, bool)> = match &self.rec {
+            Some(r) => r.tracks().to_vec(),
+            None => self
+                .planned_tracks()
+                .into_iter()
+                .map(|t| (t.clone(), self.rec_muted.contains(&t)))
+                .collect(),
+        };
+        for (title, muted) in tracks {
+            let label = match title.as_str() {
+                record::TRACK_SYSTEM => "Som do PC",
+                t => t,
+            };
+            let mut on = !muted;
+            let hint = muted.then_some("mudo só na gravação");
+            if !theme::switch_row(ui, label, hint, &mut on) {
+                continue;
+            }
+            if let Some(Err(e)) = self.rec.as_mut().map(|r| r.set_muted(&title, !on)) {
+                self.rec_error = Some(e.to_string());
+                continue;
+            }
+            match on {
+                true => self.rec_muted.remove(&title),
+                false => self.rec_muted.insert(title),
+            };
+        }
+    }
+
     fn record_tab(&mut self, ui: &mut egui::Ui) {
         let recording = self.rec.is_some();
         card(ui, "Gravar", |ui| {
             ui.add_enabled_ui(!recording, |ui| {
                 if let Some(i) = segmented(
                     ui,
-                    &["Vídeo e som", "Só áudio"],
-                    Some(!self.rec_video as usize),
+                    &["Câmera", "Tela", "Só áudio"],
+                    Some(match (self.rec_video, self.rec_screen) {
+                        (true, _) => 0,
+                        (_, true) => 1,
+                        _ => 2,
+                    }),
                 ) {
                     self.rec_video = i == 0;
-                    if (self.rec_video || !self.rec_system) && self.rec_audio == "todos" {
+                    self.rec_screen = i == 1;
+                    if self.rec_screen {
+                        // a tela grava com todas as fontes de som
+                        self.rec_audio = "todos".into();
+                    } else if (self.rec_video || !self.rec_system) && self.rec_audio == "todos" {
                         self.rec_audio = "padrao".into();
                     }
-                    if !self.rec_video && !self.rec_system && self.rec_audio == "nenhum" {
+                    if i == 2 && !self.rec_system && self.rec_audio == "nenhum" {
                         self.rec_audio = "padrao".into();
                     }
                 }
                 ui.add_space(6.0);
+                if self.rec_screen {
+                    // gravando, a escolha já foi feita: sobra lugar para os mudos
+                    if !recording {
+                        self.screen.ui(ui);
+                    }
+                    return;
+                }
                 if !self.rec_video {
                     let changed = ui
                         .checkbox(
@@ -1067,10 +1155,15 @@ impl App {
                     self.start_recording();
                 }
             }
+            ui.add_space(6.0);
+            self.track_switches(ui);
             ui.add_space(4.0);
             let dir = match &self.rec {
                 Some(r) => r.path().display().to_string(),
-                None => format!("{}/", record::default_dir(self.rec_video).display()),
+                None => format!(
+                    "{}/",
+                    record::default_dir(self.rec_format().has_video()).display()
+                ),
             };
             ui.label(
                 RichText::new(format!("Salva em {dir}"))
@@ -1296,18 +1389,18 @@ impl App {
     }
 }
 
-/// `--tab luz|imagem|microfone|gravar|dispositivo` abre direto numa aba.
+fn tab_arg() -> Option<String> {
+    let mut args = std::env::args().skip_while(|a| a != "--tab");
+    args.nth(1)
+}
+
+/// `--tab luz|imagem|microfone|gravar|tela|dispositivo` abre direto numa aba
+/// (`tela` é a de gravar, já na gravação da tela).
 fn initial_tab() -> Tab {
-    let args: Vec<String> = std::env::args().collect();
-    match args
-        .iter()
-        .position(|a| a == "--tab")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-    {
+    match tab_arg().as_deref() {
         Some("imagem") => Tab::Image,
         Some("microfone") => Tab::Mic,
-        Some("gravar") => Tab::Record,
+        Some("gravar" | "tela") => Tab::Record,
         Some("dispositivo") => Tab::Device,
         _ => Tab::Light,
     }
