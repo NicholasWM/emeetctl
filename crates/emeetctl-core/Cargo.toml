@@ -11,4 +11,5 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 v4l.workspace = true
+x11rb.workspace = true
 zune-jpeg.workspace = true

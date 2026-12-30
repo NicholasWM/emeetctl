@@ -11,20 +11,23 @@
 //! - Áudio: qualquer entrada do PipeWire pelo nome do nó, via pipewire-pulse
 //!   (a padrão do sistema, um microfone USB ou a entrada limpa).
 //! - Gravação do PC ([`PcOptions`]): o som que sai do computador (monitor da
-//!   saída padrão) e o microfone, cada um na sua trilha, e a tela inteira
-//!   (X11) se pedir vídeo. Trilhas separadas deixam a transcrição dizer quem
+//!   saída padrão) e o microfone, cada um na sua trilha, e a tela (X11) se
+//!   pedir vídeo: inteira, ou só os monitores, as áreas de trabalho e as
+//!   janelas escolhidas ([`crate::capture`]). Trilhas separadas deixam a transcrição dizer quem
 //!   falou ([`crate::transcribe`]).
 
+use crate::capture::{self, Grabber, Target};
 use crate::mic::{self, clean, PipeWire};
 use crate::virtualcam;
 use crate::{Error, Result};
 use serde::Serialize;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -220,6 +223,12 @@ impl Audio {
         }
     }
 
+    /// Todos os microfones USB, ou a entrada padrão se não há nenhum: o que a
+    /// gravação do PC usa quando ninguém escolhe.
+    pub fn every_or_default() -> Audio {
+        Audio::every().unwrap_or(Audio::Default)
+    }
+
     /// Os microfones USB que aparecem no PipeWire, um por trilha.
     fn every() -> Result<Audio> {
         let pw = PipeWire::read()?;
@@ -295,8 +304,10 @@ pub struct RecordingStatus {
 /// Gravação do PC: o som do sistema e o microfone, e a tela se `video`.
 #[derive(Debug, Clone)]
 pub struct PcOptions {
-    /// Grava a tela inteira (X11) num MKV; sem isso, só áudio num MKA.
+    /// Grava a tela (X11) num MKV; sem isso, só áudio num MKA.
     pub video: bool,
+    /// O que gravar da tela, lado a lado se for mais de um; vazio = tela inteira.
+    pub targets: Vec<Target>,
     /// O som que sai do computador (chamada, vídeo, música).
     pub system: bool,
     /// O microfone; `Audio::None` deixa só o sistema.
@@ -311,6 +322,7 @@ impl Default for PcOptions {
     fn default() -> PcOptions {
         PcOptions {
             video: false,
+            targets: vec![],
             system: true,
             mic: Audio::Default,
             output: None,
@@ -473,14 +485,42 @@ fn ffmpeg_args(o: &Options, video: Option<(&Path, bool)>, path: &Path) -> Vec<St
     a
 }
 
-/// Linha de comando do ffmpeg da gravação do PC. `screen` é a tela do X11 e
+/// De onde o ffmpeg tira a imagem da gravação do PC.
+#[derive(Debug, Clone, Copy)]
+enum Picture<'a> {
+    /// A tela inteira do X11 (`:1`), lida por ele mesmo.
+    Display(&'a str),
+    /// Quadros crus deste tamanho, no descritor [`FRAMES_FD`].
+    Frames(u32, u32),
+}
+
+/// O descritor por onde o ffmpeg recebe os quadros (alto, para não pisar nos da casa).
+const FRAMES_FD: i32 = 100;
+
+/// Linha de comando do ffmpeg da gravação do PC. `screen` é a imagem e
 /// `h264` o codificador do vídeo (`h264_nvenc` na GPU NVIDIA, ou `libx264`).
-fn pc_args(o: &PcOptions, screen: Option<&str>, h264: &str, path: &Path) -> Vec<String> {
+fn pc_args(
+    o: &PcOptions,
+    screen: Option<Picture>,
+    h264: &str,
+    zero: Duration,
+    path: &Path,
+) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostats", "-n"]
         .map(String::from)
         .to_vec();
-    if let Some(display) = screen {
-        a.extend([
+    // As fontes abrem uma depois da outra, e o ffmpeg contaria o tempo de cada
+    // uma a partir da primeira amostra dela: com dois microfones, o som do PC
+    // saía 0,3 s adiantado. Todas marcam a hora do relógio; contando a partir
+    // do mesmo instante, saem alinhadas.
+    let offset = format!("-{}.{:06}", zero.as_secs(), zero.subsec_micros());
+    let aligned = ["-itsoffset".to_string(), offset];
+    a.push("-copyts".into());
+    if screen.is_some() {
+        a.extend(aligned.clone());
+    }
+    match screen {
+        Some(Picture::Display(display)) => a.extend([
             "-thread_queue_size".into(),
             "512".into(),
             "-f".into(),
@@ -491,7 +531,27 @@ fn pc_args(o: &PcOptions, screen: Option<&str>, h264: &str, path: &Path) -> Vec<
             "1".into(),
             "-i".into(),
             display.into(),
-        ]);
+        ]),
+        Some(Picture::Frames(w, h)) => a.extend([
+            // fila curta: cada quadro cru tem dezenas de MB
+            "-thread_queue_size".into(),
+            "4".into(),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pixel_format".into(),
+            "bgr0".into(),
+            "-video_size".into(),
+            format!("{w}x{h}"),
+            "-framerate".into(),
+            o.fps.to_string(),
+            // o quadro vale a hora em que chega, como o som
+            "-use_wallclock_as_timestamps".into(),
+            "1".into(),
+            "-i".into(),
+            // não `pipe:`: com ela o ffmpeg deixa de ouvir o `q` que o para
+            format!("/dev/fd/{FRAMES_FD}"),
+        ]),
+        None => {}
     }
     let mut tracks = o.mic.sources();
     if o.system {
@@ -499,6 +559,7 @@ fn pc_args(o: &PcOptions, screen: Option<&str>, h264: &str, path: &Path) -> Vec<
         tracks.push(("@DEFAULT_MONITOR@", TRACK_SYSTEM));
     }
     for (src, title) in &tracks {
+        a.extend(aligned.clone());
         a.extend(
             [
                 "-thread_queue_size",
@@ -522,22 +583,27 @@ fn pc_args(o: &PcOptions, screen: Option<&str>, h264: &str, path: &Path) -> Vec<
     // Com mais de uma fonte, a primeira trilha é a mistura de todas: o player
     // toca a primeira e só ela, e assim quem ouve escuta tudo junto.
     let mixed = tracks.len() > 1;
+    // silêncio até a fonte começar, e onde ela falhar: a mistura não olha a hora
+    let sync = "aresample=async=1:first_pts=0";
+    let n = tracks.len();
+    let mut graph: Vec<String> = (0..n)
+        .map(|i| match mixed {
+            true => format!("[{}:a]{sync},asplit[m{i}][t{i}]", first_audio + i),
+            false => format!("[{}:a]{sync}[t{i}]", first_audio + i),
+        })
+        .collect();
     if mixed {
-        let inputs: String = (0..tracks.len())
-            .map(|i| format!("[{}:a]", first_audio + i))
-            .collect();
-        a.extend([
-            "-filter_complex".into(),
-            format!(
-                "{inputs}amix=inputs={}:duration=longest:normalize=0[tudo]",
-                tracks.len()
-            ),
-            "-map".into(),
-            "[tudo]".into(),
-        ]);
+        let inputs: String = (0..n).map(|i| format!("[m{i}]")).collect();
+        graph.push(format!(
+            "{inputs}amix=inputs={n}:duration=longest:normalize=0[tudo]"
+        ));
     }
-    for i in 0..tracks.len() {
-        a.extend(["-map".into(), format!("{}:a", first_audio + i)]);
+    a.extend(["-filter_complex".into(), graph.join(";")]);
+    if mixed {
+        a.extend(["-map", "[tudo]"].map(String::from));
+    }
+    for i in 0..n {
+        a.extend(["-map".into(), format!("[t{i}]")]);
     }
     let titles = mixed
         .then_some(TRACK_ALL)
@@ -552,6 +618,22 @@ fn pc_args(o: &PcOptions, screen: Option<&str>, h264: &str, path: &Path) -> Vec<
     }
     if let Some(s) = o.seconds {
         a.extend(["-t".into(), s.to_string()]);
+    }
+    if let Some(Picture::Frames(w, h)) = screen {
+        // quadro que atrasou é repetido: a imagem não corre na frente do som
+        a.extend(["-r".into(), o.fps.to_string()]);
+        // e se o emeetctl morrer, os quadros acabam e o arquivo fecha sozinho,
+        // em vez de os microfones seguirem gravando
+        a.extend(["-vsync", "cfr", "-shortest"].map(String::from));
+        let max = capture::MAX_SIDE;
+        if w > max || h > max {
+            a.extend([
+                "-vf".into(),
+                format!(
+                    "scale={max}:{max}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+                ),
+            ]);
+        }
     }
     if screen.is_some() {
         a.extend(["-c:v".into(), h264.into()]);
@@ -628,9 +710,23 @@ impl Recorder {
                 "sem som do sistema e sem microfone não há o que gravar".into(),
             ));
         }
-        let screen = match o.video {
+        if !o.video && !o.targets.is_empty() {
+            return Err(Error::Invalid(
+                "escolher janela, monitor ou área só vale gravando a tela".into(),
+            ));
+        }
+        let display = match o.video {
             true => Some(screen()?),
             false => None,
+        };
+        let chosen = !o.targets.is_empty() && o.targets != [Target::Screen];
+        let shown = match (&display, chosen) {
+            (Some(_), true) => {
+                let all = capture::targets()?;
+                let names: Vec<String> = o.targets.iter().map(|t| all.label(t)).collect();
+                Some(names.join(" + "))
+            }
+            (d, _) => d.clone(),
         };
         let format = o.format();
         let path = match &o.output {
@@ -645,18 +741,30 @@ impl Recorder {
             return Err(Error::Invalid(format!("{} já existe", path.display())));
         }
         let start = |h264: &str| {
-            Recorder::spawn(
-                &pc_args(o, screen.as_deref(), h264, &path),
+            let grabber = match chosen {
+                true => Some(Grabber::new(&o.targets)?),
+                false => None,
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let picture = match (&grabber, &display) {
+                (Some(g), _) => Some(Picture::Frames(g.size().0, g.size().1)),
+                (None, d) => d.as_deref().map(Picture::Display),
+            };
+            Recorder::spawn_with(
+                &pc_args(o, picture, h264, now, &path),
                 path.clone(),
                 format,
                 o.mic.clone(),
-                screen.clone(),
+                shown.clone(),
                 o.system,
+                grabber.map(|g| (g, o.fps)),
             )
         };
         match start("h264_nvenc") {
             // sem GPU NVIDIA (ou sem NVENC no ffmpeg): codifica na CPU
-            Err(_) if screen.is_some() => {
+            Err(_) if display.is_some() => {
                 // o ffmpeg abre o arquivo antes de iniciar o codificador
                 let _ = std::fs::remove_file(&path);
                 start("libx264")
@@ -673,10 +781,43 @@ impl Recorder {
         video: Option<String>,
         system: bool,
     ) -> Result<Recorder> {
+        Recorder::spawn_with(args, path, format, audio, video, system, None)
+    }
+
+    /// Como [`Recorder::spawn`], com os quadros da tela indo por [`FRAMES_FD`].
+    fn spawn_with(
+        args: &[String],
+        path: PathBuf,
+        format: Format,
+        audio: Audio,
+        video: Option<String>,
+        system: bool,
+        frames: Option<(Grabber, u32)>,
+    ) -> Result<Recorder> {
         if path.exists() {
             return Err(Error::Invalid(format!("{} já existe", path.display())));
         }
-        let mut child = Command::new("ffmpeg")
+        let mut command = Command::new("ffmpeg");
+        let frames = match frames {
+            Some((g, fps)) => {
+                let (reader, writer) = std::io::pipe()?;
+                let fd = reader.as_raw_fd();
+                unsafe {
+                    command.pre_exec(move || match libc::dup2(fd, FRAMES_FD) {
+                        -1 => Err(std::io::Error::last_os_error()),
+                        // já era ele: o dup2 não faz nada, e ele fecharia no exec
+                        _ if fd == FRAMES_FD => match libc::fcntl(fd, libc::F_SETFD, 0) {
+                            -1 => Err(std::io::Error::last_os_error()),
+                            _ => Ok(()),
+                        },
+                        _ => Ok(()),
+                    });
+                }
+                Some((g, fps, reader, writer))
+            }
+            None => None,
+        };
+        let mut child = command
             .args(args)
             // grupo próprio: o Ctrl+C do terminal não chega nele, quem para é o `q`
             .process_group(0)
@@ -690,6 +831,12 @@ impl Recorder {
                 }
                 _ => Error::Io(e),
             })?;
+        if let Some((g, fps, reader, writer)) = frames {
+            // a ponta de leitura fica só com o ffmpeg: quando ele sai, a
+            // escrita falha e a thread termina
+            drop(reader);
+            std::thread::spawn(move || capture::feed(g, fps, writer));
+        }
         let stderr = Arc::new(Mutex::new(String::new()));
         if let Some(mut err) = child.stderr.take() {
             let buf = stderr.clone();
@@ -811,6 +958,8 @@ impl Drop for Recorder {
 mod tests {
     use super::*;
 
+    const ZERO: Duration = Duration::from_micros(1_000_250);
+
     #[test]
     fn formats_round_trip() {
         for f in Format::VIDEO.into_iter().chain(Format::AUDIO) {
@@ -867,11 +1016,11 @@ mod tests {
     fn pc_audio_only_puts_mic_and_system_in_separate_tracks() {
         let o = PcOptions::default();
         assert_eq!(o.format(), Format::Mka);
-        let a = pc_args(&o, None, "h264_nvenc", Path::new("/x.mka")).join(" ");
+        let a = pc_args(&o, None, "h264_nvenc", ZERO, Path::new("/x.mka")).join(" ");
         assert!(!a.contains("x11grab"));
         assert!(a.contains("-stream_name Microfone -i default"));
         assert!(a.contains("-stream_name Sistema -i @DEFAULT_MONITOR@"));
-        assert!(a.contains("-filter_complex [0:a][1:a]amix=inputs=2:duration=longest:normalize=0[tudo] -map [tudo] -map 0:a -map 1:a"));
+        assert!(a.contains("-filter_complex [0:a]aresample=async=1:first_pts=0,asplit[m0][t0];[1:a]aresample=async=1:first_pts=0,asplit[m1][t1];[m0][m1]amix=inputs=2:duration=longest:normalize=0[tudo] -map [tudo] -map [t0] -map [t1]"));
         assert!(a.contains("-metadata:s:a:0 title=Tudo -disposition:a:0 default"));
         assert!(a.contains("-metadata:s:a:1 title=Microfone -disposition:a:1 0"));
         assert!(a.contains("-metadata:s:a:2 title=Sistema -disposition:a:2 0"));
@@ -888,12 +1037,12 @@ mod tests {
             ]),
             ..PcOptions::default()
         };
-        let a = pc_args(&o, None, "h264_nvenc", Path::new("/x.mka")).join(" ");
+        let a = pc_args(&o, None, "h264_nvenc", ZERO, Path::new("/x.mka")).join(" ");
         assert!(a.contains("-stream_name Microfone · Yeti Nano -i yeti"));
         assert!(a.contains("-stream_name Microfone · S600L (câmera) -i s600l"));
         assert!(a.contains("-stream_name Sistema -i @DEFAULT_MONITOR@"));
         assert!(a.contains("amix=inputs=3"));
-        assert!(a.contains("-map [tudo] -map 0:a -map 1:a -map 2:a"));
+        assert!(a.contains("-map [tudo] -map [t0] -map [t1] -map [t2]"));
         assert!(a.contains("-metadata:s:a:3 title=Sistema"));
     }
 
@@ -913,12 +1062,58 @@ mod tests {
             ..PcOptions::default()
         };
         assert_eq!(o.format(), Format::Mkv);
-        let a = pc_args(&o, Some(":1"), "h264_nvenc", Path::new("/x.mkv")).join(" ");
+        let a = pc_args(
+            &o,
+            Some(Picture::Display(":1")),
+            "h264_nvenc",
+            ZERO,
+            Path::new("/x.mkv"),
+        )
+        .join(" ");
         assert!(a.contains("-f x11grab -framerate 15 -draw_mouse 1 -i :1"));
-        assert!(a.contains("-map 0:v -map 1:a -metadata:s:a:0 title=Sistema"));
+        assert!(a.contains("-map 0:v -filter_complex [1:a]aresample=async=1:first_pts=0[t0] -map [t0] -metadata:s:a:0 title=Sistema"));
         assert!(a.contains("-t 3 -c:v h264_nvenc -preset p4 -cq 30"));
-        let cpu = pc_args(&o, Some(":1"), "libx264", Path::new("/x.mkv")).join(" ");
+        let cpu = pc_args(
+            &o,
+            Some(Picture::Display(":1")),
+            "libx264",
+            ZERO,
+            Path::new("/x.mkv"),
+        )
+        .join(" ");
         assert!(cpu.contains("-c:v libx264 -preset veryfast -crf 28"));
+    }
+
+    #[test]
+    fn pc_with_chosen_targets_reads_raw_frames_and_fits_the_encoder() {
+        let o = PcOptions {
+            video: true,
+            targets: vec![Target::Window { id: 1 }],
+            ..PcOptions::default()
+        };
+        let args = |w, h| {
+            let p = Some(Picture::Frames(w, h));
+            pc_args(&o, p, "h264_nvenc", ZERO, Path::new("/x.mkv")).join(" ")
+        };
+        let a = args(800, 600);
+        assert!(!a.contains("x11grab") && !a.contains("scale="));
+        assert!(a.contains("-f rawvideo -pixel_format bgr0 -video_size 800x600"));
+        assert!(a.contains("-i /dev/fd/100"));
+        // imagem, microfone e sistema contam do mesmo instante
+        assert!(a.contains("-copyts"));
+        assert_eq!(a.matches("-itsoffset -1.000250").count(), 3);
+        assert!(a.contains("-map 0:v -filter_complex [1:a]"));
+        assert!(a.contains("-r 15 -vsync cfr -shortest -c:v h264_nvenc"));
+        assert!(args(5120, 2160).contains("-vf scale=4096:4096"));
+    }
+
+    #[test]
+    fn choosing_a_target_without_video_is_refused() {
+        let o = PcOptions {
+            targets: vec![Target::Screen],
+            ..PcOptions::default()
+        };
+        assert!(Recorder::start_pc(&o).is_err());
     }
 
     #[test]

@@ -78,12 +78,27 @@ enum Cmd {
     /// Grava o PC: o som do sistema e o microfone em trilhas separadas (e a tela
     /// com --video), e transcreve ao parar (Ctrl+C para parar)
     Pc {
-        /// Grava também a tela inteira (X11) num MKV; sem isso, só áudio num MKA
+        /// Grava também a tela (X11) num MKV, inteira se nada for escolhido; sem
+        /// isso, só áudio num MKA
         #[arg(long)]
         video: bool,
-        /// Microfone: padrao (entrada padrão), limpo, nenhum, todos (cada
-        /// microfone USB na sua trilha), ou um microfone (placa, s600l, nano,
-        /// vid:pid, trecho do nome)
+        /// Grava uma janela, mesmo coberta ou em outra área: id ou trecho do
+        /// título ou do programa (repita para mais de uma, lado a lado)
+        #[arg(short, long, value_name = "JANELA")]
+        window: Vec<String>,
+        /// Grava uma área de trabalho, mesmo fora de vista: número, nome ou
+        /// "atual"; 2@DP-1 pega só um monitor dela (repita para mais de uma)
+        #[arg(short = 'a', long, value_name = "ÁREA")]
+        workspace: Vec<String>,
+        /// Grava um monitor, pelo nome da saída (repita para mais de um)
+        #[arg(long, value_name = "SAÍDA")]
+        monitor: Vec<String>,
+        /// Não grava: lista os monitores, as áreas de trabalho e as janelas
+        #[arg(short, long)]
+        list: bool,
+        /// Microfone: todos (cada microfone USB na sua trilha; é o padrão),
+        /// padrao (entrada padrão), limpo, nenhum, ou um microfone (placa,
+        /// s600l, nano, vid:pid, trecho do nome)
         #[arg(short, long)]
         mic: Option<String>,
         /// Não grava o som do sistema, só o microfone
@@ -374,8 +389,13 @@ fn run(cli: Cli) -> R {
             seconds,
             output,
         } => record(&format, mic.as_deref(), seconds, output, cli.json)?,
+        Cmd::Pc { list: true, .. } => list_targets(cli.json)?,
         Cmd::Pc {
             video,
+            window,
+            workspace,
+            monitor,
+            list: _,
             mic,
             no_system,
             fps,
@@ -386,10 +406,27 @@ fn run(cli: Cli) -> R {
             lang,
         } => {
             use emeetctl_core::record::{Audio, PcOptions};
+            let mut targets = Vec::new();
+            if !(window.is_empty() && workspace.is_empty() && monitor.is_empty()) {
+                let all = emeetctl_core::capture::targets()?;
+                for s in &monitor {
+                    targets.push(all.monitor(s)?);
+                }
+                for s in &workspace {
+                    targets.push(all.workspace(s)?);
+                }
+                for s in &window {
+                    targets.push(all.window(s)?);
+                }
+            }
             let o = PcOptions {
-                video,
+                video: video || !targets.is_empty(),
+                targets,
                 system: !no_system,
-                mic: Audio::parse(mic.as_deref())?,
+                mic: match mic {
+                    Some(m) => Audio::parse(Some(&m))?,
+                    None => Audio::every_or_default(),
+                },
                 output,
                 seconds,
                 fps,
@@ -587,6 +624,31 @@ fn record(
     Ok(())
 }
 
+fn list_targets(json: bool) -> R {
+    let t = emeetctl_core::capture::targets()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&t)?);
+        return Ok(());
+    }
+    println!("Monitores (--monitor)");
+    for m in &t.monitors {
+        let main = if m.primary { "  principal" } else { "" };
+        println!("  {}  {}x{}{main}", m.name, m.rect.width, m.rect.height);
+    }
+    println!("\nÁreas de trabalho (--workspace)");
+    for w in &t.workspaces {
+        let here = if w.current { "  à vista" } else { "" };
+        println!("  {}  {}{here}", w.number, w.name);
+    }
+    println!("\nJanelas (--window)");
+    for w in &t.windows {
+        let area = w.workspace.map_or("todas".into(), |n| format!("área {n}"));
+        let min = if w.minimized { "  minimizada" } else { "" };
+        println!("  {:#010x}  {area:<7} {}{min}", w.id, w.title);
+    }
+    Ok(())
+}
+
 fn pc(
     o: &emeetctl_core::record::PcOptions,
     t: Option<emeetctl_core::transcribe::Options>,
@@ -605,7 +667,11 @@ fn pc(
     let st = rec.status();
     let mut what = Vec::new();
     if let Some(v) = &st.video {
-        what.push(format!("tela {v}"));
+        what.push(if o.targets.is_empty() {
+            format!("tela {v}")
+        } else {
+            v.clone()
+        });
     }
     if st.system {
         what.push("som do sistema".into());

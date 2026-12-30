@@ -1119,6 +1119,7 @@ dependencies = [
  "serde",
  "serde_json",
  "v4l",
+ "x11rb",
  "zune-jpeg 0.4.21",
 ]
 

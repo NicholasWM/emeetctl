@@ -4,6 +4,7 @@
 //! O protocolo da luz foi decifrado por captura USB passiva do EMEET Studio 2.0.4
 //! (firmware 1.0.19). Só os opcodes observados na captura são enviados.
 
+pub mod capture;
 pub mod device;
 pub mod light;
 pub mod mic;
